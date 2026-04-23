@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AISE Chatroom</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+</head>
+<body>
+  <main class="page">
+    <header class="header">
+      <h1>AISE Chatroom</h1>
+      <p>Ein globaler Raum. Name festlegen, Raum betreten, Nachrichten austauschen, Raum verlassen.</p>
+    </header>
+
+    <div id="feedback" aria-live="polite"></div>
+
+    <section id="beforeView" class="view active panel">
+      <h2>Vor dem Betreten</h2>
+      <div class="stack">
+        <p class="hint">Gib zuerst einen Namen ein. Ohne Namen ist das Betreten nicht möglich.</p>
+        <div class="field">
+          <label for="nameInput">Dein Name</label>
+          <input id="nameInput" type="text" maxlength="{{ max_name_length }}" placeholder="Namen eingeben" autocomplete="nickname" />
+        </div>
+        <button id="joinButton" class="primary">Raum betreten</button>
+      </div>
+    </section>
+
+    <section id="roomView" class="view">
+      <section class="panel">
+        <h2>Im Raum</h2>
+        <div class="stack">
+          <div id="presenceBadge" class="badge joined"></div>
+          <p class="hint">Während du anwesend bist, kannst du Nachrichten lesen und senden.</p>
+          <button id="leaveButton" class="secondary">Raum verlassen</button>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="section-headline">
+          <h2>Nachrichten</h2>
+          <span id="participantCount" class="meta-pill">0 anwesend</span>
+        </div>
+        <div id="messageArea" class="message-area"></div>
+      </section>
+
+      <section class="panel">
+        <h2>Nachricht senden</h2>
+        <div class="field">
+          <label for="messageInput">Nachricht</label>
+          <textarea id="messageInput" maxlength="{{ max_message_length }}" placeholder="Nachricht schreiben"></textarea>
+        </div>
+        <div class="composer-actions">
+          <p class="hint">Die Nachricht wird für alle aktuell Teilnehmenden sichtbar.</p>
+          <button id="sendButton" class="primary">Senden</button>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <script>
+    const pollIntervalMs = {{ poll_interval_hint_seconds * 1000 }};
+
+    const state = {
+      currentName: "",
+      present: false,
+      messages: [],
+      pollHandle: null,
+    };
+
+    const feedback = document.getElementById("feedback");
+    const beforeView = document.getElementById("beforeView");
+    const roomView = document.getElementById("roomView");
+    const nameInput = document.getElementById("nameInput");
+    const joinButton = document.getElementById("joinButton");
+    const leaveButton = document.getElementById("leaveButton");
+    const presenceBadge = document.getElementById("presenceBadge");
+    const participantCount = document.getElementById("participantCount");
+    const messageArea = document.getElementById("messageArea");
+    const messageInput = document.getElementById("messageInput");
+    const sendButton = document.getElementById("sendButton");
+
+    function escapeHtml(text) {
+      const div = document.createElement("div");
+      div.textContent = text;
+      return div.innerHTML;
+    }
+
+    function showFeedback(text, type = "info") {
+      feedback.innerHTML = `<div class="notice ${type}">${escapeHtml(text)}</div>`;
+    }
+
+    function clearFeedback() {
+      feedback.innerHTML = "";
+    }
+
+    function formatTime(isoString) {
+      const date = new Date(isoString);
+      if (Number.isNaN(date.getTime())) return "";
+      return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    }
+
+    function renderMessages() {
+      if (state.messages.length === 0) {
+        messageArea.innerHTML = '<div class="empty">Noch keine Nachrichten vorhanden.</div>';
+        return;
+      }
+
+      messageArea.innerHTML = state.messages.map((msg) => {
+        const selfClass = msg.author === state.currentName ? "self" : "";
+        return `
+          <article class="message ${selfClass}">
+            <div class="message-header">
+              <strong>${escapeHtml(msg.author)}</strong>
+              <span class="meta">${escapeHtml(formatTime(msg.created_at))}</span>
+            </div>
+            <div>${escapeHtml(msg.text)}</div>
+          </article>
+        `;
+      }).join("");
+
+      messageArea.scrollTop = messageArea.scrollHeight;
+    }
+
+    function switchView() {
+      beforeView.classList.toggle("active", !state.present);
+      roomView.classList.toggle("active", state.present);
+    }
+
+    function updateUi() {
+      joinButton.disabled = nameInput.value.trim() === "";
+      sendButton.disabled = !state.present;
+      presenceBadge.textContent = state.present ? `Im Chatroom als ${state.currentName}` : "Nicht anwesend";
+      switchView();
+      renderMessages();
+    }
+
+    async function api(path, options = {}) {
+      const response = await fetch(path, {
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        ...options,
+      });
+
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(payload.error || "Unbekannter Fehler.");
+      }
+      return payload;
+    }
+
+    async function refreshState(showErrors = false) {
+      if (!state.present) return;
+
+      try {
+        const payload = await api("/api/state", { method: "GET" });
+        state.messages = payload.messages || [];
+        state.currentName = payload.participant_name || state.currentName;
+        participantCount.textContent = `${payload.participant_count} anwesend`;
+        updateUi();
+      } catch (error) {
+        state.present = false;
+        state.messages = [];
+        stopPolling();
+        updateUi();
+        if (showErrors) {
+          showFeedback(error.message, "error");
+        }
+      }
+    }
+
+    function startPolling() {
+      stopPolling();
+      state.pollHandle = window.setInterval(() => refreshState(false), pollIntervalMs);
+    }
+
+    function stopPolling() {
+      if (state.pollHandle !== null) {
+        window.clearInterval(state.pollHandle);
+        state.pollHandle = null;
+      }
+    }
+
+    async function joinChat() {
+      const name = nameInput.value.trim();
+      if (!name) {
+        showFeedback("Bitte zuerst einen Namen eingeben.", "error");
+        return;
+      }
+
+      try {
+        const payload = await api("/api/join", {
+          method: "POST",
+          body: JSON.stringify({ name }),
+        });
+        state.currentName = payload.name;
+        state.present = true;
+        clearFeedback();
+        updateUi();
+        await refreshState(true);
+        startPolling();
+      } catch (error) {
+        showFeedback(error.message, "error");
+      }
+    }
+
+    async function leaveChat() {
+      try {
+        await api("/api/leave", {
+          method: "POST",
+          body: JSON.stringify({}),
+        });
+      } catch (error) {
+        showFeedback(error.message, "error");
+      }
+
+      state.present = false;
+      state.messages = [];
+      messageInput.value = "";
+      stopPolling();
+      showFeedback("Du hast den Raum verlassen.", "info");
+      updateUi();
+    }
+
+    async function sendMessage() {
+      const text = messageInput.value.trim();
+      if (!text) {
+        showFeedback("Bitte eine Nachricht eingeben.", "error");
+        return;
+      }
+
+      try {
+        await api("/api/messages", {
+          method: "POST",
+          body: JSON.stringify({ text }),
+        });
+        messageInput.value = "";
+        clearFeedback();
+        await refreshState(true);
+      } catch (error) {
+        showFeedback(error.message, "error");
+      }
+    }
+
+    joinButton.addEventListener("click", joinChat);
+    leaveButton.addEventListener("click", leaveChat);
+    sendButton.addEventListener("click", sendMessage);
+
+    nameInput.addEventListener("input", updateUi);
+    nameInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !joinButton.disabled) {
+        joinChat();
+      }
+    });
+
+    messageInput.addEventListener("keydown", (event) => {
+      if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+        sendMessage();
+      }
+    });
+
+    window.addEventListener("beforeunload", () => {
+      if (state.present) {
+        navigator.sendBeacon("/api/leave", new Blob([JSON.stringify({})], { type: "application/json" }));
+      }
+    });
+
+    updateUi();
+  </script>
+</body>
+</html>
